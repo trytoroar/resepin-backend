@@ -1259,6 +1259,79 @@ def llm_nutrition(
         return out
 
 
+def _ffmpeg_exe() -> str | None:
+    """Cari ffmpeg: pakai binary dari paket imageio-ffmpeg, lalu PATH sistem."""
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        pass
+    return shutil.which("ffmpeg")
+
+
+def _extract_frames(media_path: str, workdir: str, duration: int, count: int = 4) -> list[str]:
+    """Ambil beberapa frame dari video (butuh ffmpeg)."""
+    exe = _ffmpeg_exe()
+    if not exe or not duration:
+        return []
+    points = [duration * f for f in (0.12, 0.37, 0.62, 0.87)][:count]
+    frames: list[str] = []
+    for i, t in enumerate(points):
+        out = os.path.join(workdir, f"frame_{i}.jpg")
+        try:
+            subprocess.run(
+                [exe, "-ss", f"{t:.1f}", "-i", media_path, "-frames:v", "1",
+                 "-vf", "scale=760:-2", "-q:v", "4", "-y", out],
+                capture_output=True, timeout=90,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[frames] gagal: {e}")
+            continue
+        if os.path.exists(out) and os.path.getsize(out) > 1000:
+            frames.append(out)
+    return frames
+
+
+def vision_ocr_text(frames: list[str]) -> str:
+    """Baca semua teks yang tampil di video memakai Gemini vision."""
+    if not frames or not os.getenv("OPENAI_API_KEY"):
+        return ""
+    import base64
+
+    content: list[dict[str, Any]] = [{
+        "type": "text",
+        "text": (
+            "Ini beberapa frame dari video resep masakan. Tulis ULANG semua teks "
+            "yang terlihat di layar (daftar bahan, ukuran, dan langkah memasak) apa "
+            "adanya, dipisah baris baru. Jangan menambah bahan yang tidak tertulis."
+        ),
+    }]
+    for f in frames:
+        with open(f, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+
+    try:
+        with httpx.Client(timeout=90) as c:
+            r = c.post(
+                f"{OPENAI_BASE_URL.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
+                json={
+                    "model": os.getenv("OPENAI_MODEL", "gemini-flash-lite-latest"),
+                    "messages": [{"role": "user", "content": content}],
+                    "temperature": 0,
+                },
+            )
+        if r.status_code >= 400:
+            print(f"[vision] HTTP {r.status_code}: {r.text[:200]}")
+            return ""
+        return (r.json()["choices"][0]["message"]["content"] or "").strip()
+    except Exception as e:  # noqa: BLE001
+        print(f"[vision] gagal: {type(e).__name__}: {e}")
+        return ""
+
+
 def _tikwm_resolve(url: str) -> dict[str, Any] | None:
     """Ambil metadata + URL CDN langsung dari TikTok lewat API publik tikwm.
 
@@ -1344,15 +1417,21 @@ def extract(req: ExtractRequest):
                 transcript = tr["text"] if tr else ""
                 engine_tr = tr["engine"] if tr else "none"
                 title_seed = tk["title"][:120] or "Resep dari video"
-                merged = llm_normalize(tk["title"], transcript, title_seed, "")
+                ocr_text = ""
+                frames: list[str] = []
+                if os.getenv("VISION_OCR", "1") == "1":
+                    frames = _extract_frames(media_path, workdir, tk["duration"])
+                    ocr_text = vision_ocr_text(frames)
+                    print(f"[vision] frame: {len(frames)} | teks: {len(ocr_text)} char")
+                merged = llm_normalize(tk["title"], transcript, title_seed, ocr_text)
                 return {
                     "title": merged["title"],
                     "cookware": merged["cookware"],
                     "ingredients": merged["ingredients"],
                     "instructions": merged["instructions"],
                     "caption": tk["title"][:4000],
-                    "ocr_text": "",
-                    "ocr_frames": 0,
+                    "ocr_text": ocr_text[:4000],
+                    "ocr_frames": len(frames),
                     "transcript": transcript[:8000],
                     "language": "id",
                     "uploader": tk["uploader"],
