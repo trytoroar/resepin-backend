@@ -1,0 +1,16 @@
+# Backend Resepin — mode RINGAN (GPU/Whisper tidak lokal)
+# Cocok untuk hosting gratis CPU kecil (Render/Koyeb 512 MB).
+# Transkripsi memakai API (Groq Whisper), normalisasi memakai LLM (Gemini).
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1     PIP_NO_CACHE_DIR=1     DISABLE_OCR=1     MAX_AUDIO_SECONDS=300     OPENAI_MODEL=gemini-flash-lite-latest     OPENAI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai     OPENAI_FALLBACK_MODELS=gemini-flash-latest     TRANSCRIBE_API_URL=https://api.groq.com/openai/v1     TRANSCRIBE_API_MODEL=whisper-large-v3-turbo
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg     && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements-light.txt .
+RUN pip install --no-cache-dir -r requirements-light.txt
+COPY app.py .
+
+# Render memberi PORT lewat environment
+CMD ["sh", "-c", "python -m uvicorn app:app --host 0.0.0.0 --port ${PORT:-8000}"]
