@@ -263,8 +263,13 @@ def transcribe_api(audio_path: str) -> dict[str, Any] | None:
     if not base or not key:
         return None
     try:
+        ext = os.path.splitext(audio_path)[1].lower().lstrip(".")
+        mime = {
+            "mp4": "video/mp4", "m4a": "audio/mp4", "webm": "video/webm",
+            "mp3": "audio/mpeg", "wav": "audio/wav", "ogg": "audio/ogg",
+        }.get(ext, "audio/mpeg")
         with open(audio_path, "rb") as f:
-            files = {"file": (os.path.basename(audio_path), f, "audio/mpeg")}
+            files = {"file": (os.path.basename(audio_path), f, mime)}
             data = {"model": model, "language": "id", "response_format": "json"}
             with httpx.Client(timeout=120) as client:
                 r = client.post(
@@ -1254,6 +1259,54 @@ def llm_nutrition(
         return out
 
 
+def _tikwm_resolve(url: str) -> dict[str, Any] | None:
+    """Ambil metadata + URL CDN langsung dari TikTok lewat API publik tikwm.
+
+    Menghindari yt-dlp & ffmpeg (hosting serverless tidak punya keduanya).
+    """
+    if "tiktok.com" not in url.lower():
+        return None
+    try:
+        with httpx.Client(timeout=40, follow_redirects=True) as c:
+            r = c.get(
+                "https://tikwm.com/api/",
+                params={"url": url, "hd": 0},
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+        d = r.json()
+        if d.get("code") != 0 or not d.get("data"):
+            print(f"[tikwm] gagal: {d.get('msg')}")
+            return None
+        data = d["data"]
+        play = data.get("play") or data.get("wmplay") or ""
+        if not play:
+            return None
+        author = data.get("author") or {}
+        return {
+            "title": (data.get("title") or "").strip(),
+            "play_url": play,
+            "duration": int(data.get("duration") or 0),
+            "uploader": author.get("unique_id") or author.get("nickname") or "",
+            "webpage_url": url,
+        }
+    except Exception as e:  # noqa: BLE001
+        print(f"[tikwm] error: {type(e).__name__}: {e}")
+        return None
+
+
+def _download_file(url: str, dest: str) -> int:
+    """Unduh URL apa pun ke file, kembalikan ukuran (byte)."""
+    with httpx.Client(timeout=120, follow_redirects=True) as c:
+        with c.stream("GET", url, headers={"User-Agent": "Mozilla/5.0"}) as r:
+            r.raise_for_status()
+            size = 0
+            with open(dest, "wb") as f:
+                for chunk in r.iter_bytes(65536):
+                    f.write(chunk)
+                    size += len(chunk)
+    return size
+
+
 @app.post("/nutrition")
 def nutrition(req: NutritionRequest):
     """Estimasi nilai gizi per porsi (LLM atau tabel heuristik)."""
@@ -1268,6 +1321,54 @@ def extract(req: ExtractRequest):
     started = time.time()
     workdir = tempfile.mkdtemp(prefix="resepin_")
     try:
+        # ---- jalur serverless: TikTok via tikwm (tanpa yt-dlp/ffmpeg) ----
+        if os.getenv("TIKTOK_RESOLVER", "tikwm") == "tikwm":
+            tk = _tikwm_resolve(req.url)
+            if tk:
+                if tk["duration"] and tk["duration"] > MAX_AUDIO_SECONDS:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Durasi video {tk['duration']}s melebihi batas "
+                               f"{MAX_AUDIO_SECONDS}s",
+                    )
+                media_path = os.path.join(workdir, "video.mp4")
+                try:
+                    size = _download_file(tk["play_url"], media_path)
+                except Exception as e:  # noqa: BLE001
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Gagal mengunduh video dari TikTok: "
+                               f"{type(e).__name__}: {e}",
+                    )
+                tr = transcribe_api(media_path) if req.transcribe else None
+                transcript = tr["text"] if tr else ""
+                engine_tr = tr["engine"] if tr else "none"
+                title_seed = tk["title"][:120] or "Resep dari video"
+                merged = llm_normalize(tk["title"], transcript, title_seed, "")
+                return {
+                    "title": merged["title"],
+                    "cookware": merged["cookware"],
+                    "ingredients": merged["ingredients"],
+                    "instructions": merged["instructions"],
+                    "caption": tk["title"][:4000],
+                    "ocr_text": "",
+                    "ocr_frames": 0,
+                    "transcript": transcript[:8000],
+                    "language": "id",
+                    "uploader": tk["uploader"],
+                    "source_url": tk["webpage_url"],
+                    "engine": merged["engine"],
+                    "transcribe_engine": engine_tr,
+                    "elapsed_seconds": round(time.time() - started, 1),
+                    "timings": {
+                        "download_s": round(time.time() - started, 1),
+                        "whisper_ocr_s": 0,
+                        "llm_s": 0,
+                        "duration_s": tk["duration"],
+                        "media_mb": round(size / 1e6, 1),
+                    },
+                }
+
         if LIGHT_MODE:
             # ---- jalur ringan: audio -> LLM (tanpa Whisper/OCR) ----
             meta = _download_audio_only(req.url, workdir)
