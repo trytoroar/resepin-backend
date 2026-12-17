@@ -1,6 +1,0 @@
-fastapi
-uvicorn[standard]
-yt-dlp
-httpx
-curl_cffi
-python-dotenv
