@@ -1,0 +1,59 @@
+name: Keep Supabase Active
+
+# Supabase gratis "pause" bila 7 hari tanpa aktivitas apa pun.
+# Workflow ini memanggil REST API Supabase setiap 3 hari agar project
+# tetap aktif, sehingga aplikasi Resepin bisa dipakai kapan saja
+# (tanpa bergantung pada laptop pengembang).
+
+on:
+  schedule:
+    - cron: "0 3 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ping semua tabel Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "::error::Secret SUPABASE_URL / SUPABASE_KEY belum diisi"
+            exit 1
+          fi
+          gagal=0
+          for t in recipes profiles collections collection_recipes notes feedback fridge_items cooked_recipes; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" \
+              "$SUPABASE_URL/rest/v1/$t?select=*&limit=1" \
+              -H "apikey: $SUPABASE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_KEY")
+            echo "$t -> HTTP $code"
+            if [ "$code" != "200" ]; then gagal=1; fi
+          done
+          echo "selesai (gagal=$gagal)"
+          exit $gagal
+
+      - name: Jaga workflow tetap aktif (stempel tiap 40 hari)
+        run: |
+          STAMP=.github/keepalive.txt
+          last=$(cat "$STAMP" 2>/dev/null || echo 2000-01-01)
+          hari=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
+          echo "stempel terakhir: $last -> $hari hari lalu"
+          if [ "$hari" -ge 40 ]; then
+            date -u +%F > "$STAMP"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "$STAMP"
+            git commit -m "chore: keepalive $(date -u +%F)"
+            git push
+            echo "stempel diperbarui"
+          else
+            echo "belum perlu diperbarui"
+          fi
