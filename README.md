@@ -36,3 +36,15 @@ tanpa Whisper lokal** — semua lewat API gratis sehingga bisa jalan di Vercel H
 pip install -r requirements.txt
 uvicorn app:app --port 8002
 ```
+
+## Keep-alive Supabase (GitHub Actions)
+
+Supabase gratis akan *pause* bila 7 hari tanpa aktivitas. Workflow
+`.github/workflows/keep-supabase-alive.yml` memanggil REST API Supabase
+**setiap 3 hari** (semua 8 tabel) sehingga project tetap aktif tanpa
+bergantung pada laptop pengembang.
+
+- Secret yang dipakai: `SUPABASE_URL`, `SUPABASE_KEY`
+- Bisa dijalankan manual: tab **Actions** → *Keep Supabase Active* → **Run workflow**
+- Tiap ±40 hari workflow menulis `.github/keepalive.txt` agar GitHub tidak
+  menonaktifkan jadwal pada repo yang lama tidak aktif
